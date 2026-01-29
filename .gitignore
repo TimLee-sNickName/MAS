@@ -1,3 +1,5 @@
-.vscode/
-.cursor/
-config/API_KEY.env
+/.vscode/
+/.cursor/
+/config/API_KEY.env
+/log
+__pycache__
