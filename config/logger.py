@@ -1,7 +1,7 @@
 # config/logger_init.py
 from pathlib import Path
 from loguru import logger
-from .root_path_init import PROJECT_ROOT
+from .root_path import PROJECT_ROOT
 
 # --- 1. 配置日志路径 ---
 # 定义日志文件夹路径：MAS/logs
