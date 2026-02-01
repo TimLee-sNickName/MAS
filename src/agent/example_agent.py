@@ -12,7 +12,6 @@ agent = create_agent(
     system_prompt="你是一个严谨的法律助手。",
 )
 
-
 example = dataset[0]
 question = example['question']
 context = example['context']
