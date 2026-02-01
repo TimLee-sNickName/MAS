@@ -5,12 +5,20 @@
     from config import PROJECT_ROOT, logger, LOG_DIR, LOG_FILE_PATH
 """
 
-from .root_path_init import PROJECT_ROOT
-from .logger_init import LOG_DIR, LOG_FILE_PATH, logger
+from .root_path import PROJECT_ROOT
+from .logger import LOG_DIR, LOG_FILE_PATH, logger
+from .env import MODEL, OPENAI_BASE_URL, OPENAI_API_KEY
+
+import os
+# 只针对内网不走代理
+os.environ['NO_PROXY'] = '10.25.226.1'
 
 __all__ = [
     "PROJECT_ROOT",
     "logger",
     "LOG_DIR",
     "LOG_FILE_PATH",
+    "MODEL",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_KEY",
 ]
