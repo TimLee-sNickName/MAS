@@ -3,10 +3,12 @@
 
 使用示例:
     from config import PROJECT_ROOT, logger, LOG_DIR, LOG_FILE_PATH
+    from config import execution_logger, EXECUTION_LOG_PATH
 """
 
 from .root_path import PROJECT_ROOT
 from .logger import LOG_DIR, LOG_FILE_PATH, logger
+from .execution_logger import execution_logger, EXECUTION_LOG_PATH
 from .env import MODEL, OPENAI_BASE_URL, OPENAI_API_KEY
 
 import os
@@ -18,6 +20,8 @@ __all__ = [
     "logger",
     "LOG_DIR",
     "LOG_FILE_PATH",
+    "execution_logger",
+    "EXECUTION_LOG_PATH",
     "MODEL",
     "OPENAI_BASE_URL",
     "OPENAI_API_KEY",

@@ -1,5 +1,8 @@
+# 开头的/代表根路径开始的文件夹
+# 结尾的/代表文件夹，非文件
 /.vscode/
 /.cursor/
+/.VSCodeCounter/
 /config/API_KEY.env
 /log
 __pycache__
