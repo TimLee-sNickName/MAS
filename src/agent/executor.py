@@ -1,5 +1,43 @@
 """
 工具执行 Agent：解析 Router 的指令，可选地优化参数后调用真实工具，将原始结果回传供 Compressor 使用。
+
+整个 Agent 的运行过程：
+--------------------------------------------------------------------------------
+1. 图（或测试）调用 execute_action(action, context, refine=..., tools=...)，传入 Router 输出的 action 与当前 context。
+2. 若 action["action"] == "FINISH_AND_ANSWER"：直接返回 done=True 与 answer，流程结束。
+3. 若 refine=True：调用 refine_action(action, context)；refine_action 内部用 build_executor_prompt 拼 prompt、
+   executor_llm.invoke、_extract_json 解析，得到优化后的 action（或原 action），作为 action_to_execute。
+4. 根据 action_to_execute["action"] 在 tool_map 中查找工具函数；若无或不可调用，返回「未知工具」的 raw，done=False。
+5. 根据工具名从 action_to_execute 中取 query（keyword_search）或 entity_name（get_entity_info / get_neighbors），调用工具，
+   得到原始文本 raw。
+6. 返回 {"done": False, "raw": raw, "action_used": action_to_execute}；图的 Compressor 节点使用 raw 做信息提炼，再写回证据图谱。
+
+本文件中的方法（及作用）：
+--------------------------------------------------------------------------------
+- build_executor_prompt(instruction, context) -> str
+  用 Router 的 action（instruction）和当前上下文（context）填充 EXECUTOR_PROMPT_TEMPLATE，
+  得到「refine_action 的 LLM」的完整 prompt 字符串；供 refine_action 内部调用。
+
+- refine_action(action, context) -> dict
+  对 Router 下发的 action 做参数优化：若为 FINISH_AND_ANSWER 或 context 为空则直接返回原 action；
+  否则用 build_executor_prompt 拼 prompt，调用 executor_llm，用 _extract_json 解析响应，得到优化后的 action；
+  若解析成功则返回 refined，否则返回原 action。
+
+- _extract_json(text) -> dict | None
+  参数 text 是 executor_llm 的 response.content，即「参数优化」这一步 LLM 返回的整段原始文本（可能含说明、markdown 包裹等）。
+  从参数优化的结果中，解析 JSON 对象，包含 action 及对应参数（如 query、entity_name、answer），供 refine_action 作为优化后的 action 使用；解析失败返回 None。
+
+- execute_action(action, context, *, refine=True, tools=None) -> dict
+  主入口：接收 Router 的 action 与可选 context。若 action 为 FINISH_AND_ANSWER，直接返回
+  {"done": True, "answer": action["answer"], "raw": None, "action_used": action}，不调用任何工具；
+  否则在 refine=True 时先调用 refine_action 得到 action_to_execute，再根据 action_to_execute["action"] 从 tool_map（默认 DEFAULT_TOOLS）
+  查找可调用函数，找不到或不可调用则返回 {"done": False, "raw": "[Executor] 未知工具: ...", "action_used": action_to_execute}；
+  找到则按工具类型传入 query 或 entity_name 执行，返回 {"done": False, "raw": 工具返回的原始文本, "action_used": action_to_execute}。
+  图节点与下游 Compressor 依赖 raw 和 action_used。
+
+- _stub_keyword_search(query), _stub_get_entity_info(entity_name), _stub_get_neighbors(entity_name)
+  三个占位工具：分别对应 keyword_search / get_entity_info / get_neighbors，当前仅返回固定占位字符串，
+  实际部署时可替换为真实检索/实体页/邻居列表 API。通过 DEFAULT_TOOLS 注入给 execute_action。
 """
 import json
 import re
@@ -12,7 +50,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 # ---------------------------------------------------------------------------
 # System Prompt 模板
 # ---------------------------------------------------------------------------
-# 这个 Prompt 不是用来做“闲聊”的，而是用来做“参数清洗/优化”的。
+# 针对executor的提示词模板，用于构建Executor的提示词，先进行参数优化，再执行工具。
 # 场景举例：Router 可能会发出 {"action": "keyword_search", "query": "他的第一部电影"}
 # Executor 需要结合上下文（context），将其优化为 {"action": "keyword_search", "query": "克里斯托弗·诺兰 第一部电影"}
 EXECUTOR_PROMPT_TEMPLATE = """
@@ -53,25 +91,71 @@ EXECUTOR_PROMPT_TEMPLATE = """
 # temperature=0 确保输出格式稳定（JSON），不产生随机内容。
 executor_llm = ChatOpenAI(model=MODEL, temperature=0)
 
-
+# 构建Executor的提示词
 def build_executor_prompt(instruction: str | dict, context: str = "") -> str:
-    """填充执行器 prompt。instruction 可为 Router 返回的 action 字典或 JSON 字符串。"""
+    """
+    参数:
+        instruction (str | dict): Router 节点输出的 action 字典或其 JSON 字符串。
+        context (str): 当前可用上下文信息（如原始问题、已知实体等）；默认为空字符串。
+
+    返回值:
+        str: 填充好的 prompt 字符串，可直接送入 LLM 调用。
+
+    输入示例:
+    ----------
+    示例1:
+        instruction = {"action": "keyword_search", "query": "他的第一部电影"}
+        context = "用户问题：克里斯托弗·诺兰导演了哪些电影？已知实体：克里斯托弗·诺兰"
+        返回值为经过格式化的多行 prompt
+
+    示例2:
+        instruction = '{"action": "get_entity_info", "entity_name": "星际穿越"}'
+        context = ""
+        则 context 渲染为 "（无）"
+    """
     # 确保指令是 JSON 字符串格式，方便模型理解
     if isinstance(instruction, dict):
         instruction = json.dumps(instruction, ensure_ascii=False, indent=2)
     return EXECUTOR_PROMPT_TEMPLATE.format(
         instruction=instruction,
+        # python中万物皆有bool值，空字符串为False，非空字符串为True
+        # 如果传入的 context 为空字符串，则使用"（无）"作为默认上下文，保证 prompt 填充始终有内容
         context=context or "（无）",
     )
 
-
+# 用于参数优化的过程中(refine_action方法中)，从 LLM 的输出文本中提取 JSON 结构。（也称“JSON 提取器”）
+# 通过正则表达式提取 JSON 结构，兼容 markdown 代码块和直接裸 JSON。
 def _extract_json(text: str) -> dict | None:
-    """从模型输出中抽取 JSON。"""
-    # 边界检查
+    """
+    从 LLM（如 OpenAI/ChatGPT）的输出文本中提取 JSON 结构。
+    
+    主要用途：
+    --------------------------------------------------------
+    - 这个函数主要在参数优化后被调用，从模型的输出文本中提取 JSON 结构。
+    - 这里指的是：Executor 调用 LLM（如 ChatGPT）进行参数补全/优化后，LLM 返回的文本内容。通常 LLM 会输出一段包含工具调用参数的 JSON（或 markdown 格式包裹的 JSON），这个返回的内容需要用本函数提取出有效 JSON 结果，作为后续真实工具调用的输入参数。
+    - 兼容不同的 LLM 输出风格：可处理 markdown 代码块（```json ...``` 或 ```...```）和直接裸 JSON，以及部分不规范回复（如多余描述语）。
+    """
+
+    # 边界检查，确保输入的文本有效，防止报错
     if not text or not isinstance(text, str):
         return None
     text = text.strip()
-    # 尝试提取被 markdown 代码块包裹的 JSON 或裸 JSON
+    # 主要原理说明：
+    # 1. 优先提取 LLM 输出中带有 markdown 代码块（```json ... ```或``` ... ```）格式包裹的 JSON。
+    #    例如：模型会输出类似
+    #       ```json
+    #       {
+    #         "action": "get_entity_info",
+    #         "entity_name": "星际穿越"
+    #       }
+    #       ```
+    #    或者
+    #       ```
+    #       {...}
+    #       ```
+    #    这里优先用正则提取代码块内的内容再尝试 json 解析，确保兼容 markdown 包裹情形。
+    # 2. 若上述未能匹配/解析，再直接用 { ... } 形式正则，处理裸 json 文本。
+    # 3. 最后兜底尝试直接整体 json.loads(text)，兼容极端场景。
     for pattern in (r"```(?:json)?\s*([\s\S]*?)\s*```", r"\{[\s\S]*\}"):
         match = re.search(pattern, text)
         if match:
@@ -80,7 +164,7 @@ def _extract_json(text: str) -> dict | None:
                 return json.loads(raw)
             except json.JSONDecodeError:
                 continue
-    # 兜底：直接解析
+    # 兜底：直接整体解码，避免遗漏未被正则捕获的情况
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -88,14 +172,22 @@ def _extract_json(text: str) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
-# 默认工具实现（占位，可被真实 Wikipedia/API 替换）
+# 默认工具实现
 # ---------------------------------------------------------------------------
 # 这些以 _stub_ 开头的函数是“桩代码”（Stub）。
 # 在实际生产环境中，这里会替换为 `requests.get("https://en.wikipedia.org/...")` 等真实逻辑。
 # 目前它们只返回模拟的文本，用于测试流程是否跑通。
 
 def _stub_keyword_search(query: str) -> str:
-    """占位：关键词检索。可替换为真实 API。"""
+    """
+    占位：关键词检索。可替换为真实 API。
+    输出格式说明:
+        - 返回结果为原始检索得到的文本内容，用于后续信息提炼。
+        - 当前为占位符，实际部署时应返回诸如百科接口或Doc检索API的返回文本结果。
+        - 示例输出格式:
+            [keyword_search 占位] query=<输入的检索词>
+            <真实检索结果文本>
+    """
     return f"[keyword_search 占位] query={query}\n此处应接入真实检索接口，返回原始文本。"
 
 
@@ -109,20 +201,19 @@ def _stub_get_neighbors(entity_name: str) -> str:
     return f"[get_neighbors 占位] entity={entity_name}\n此处应接入真实邻居列表接口，返回原始文本。"
 
 
-# 默认工具映射表
-# 这种设计允许我们在测试时使用 Stub，而在运行时通过参数注入真实工具（Dependency Injection）。
+# 默认工具映射表：将工具名称映射到各自的占位（Stub）实现函数。
+# 工具名：工具的实现函数
 DEFAULT_TOOLS = {
-    "keyword_search": _stub_keyword_search,
-    "get_entity_info": _stub_get_entity_info,
-    "get_neighbors": _stub_get_neighbors,
+    "keyword_search": _stub_keyword_search,     # 关键词检索，占位实现
+    "get_entity_info": _stub_get_entity_info,   # 查询实体详情，占位实现
+    "get_neighbors": _stub_get_neighbors,       # 查询实体邻居，占位实现
 }
 
-
+"""
+使用之前构建好的参数优化prompt，调用 LLM 对 Router 的指令做参数优化（如将模糊指代改为具体实体名），返回优化后的 action。
+若 context 为空或不需要优化，则原样返回 action。
+"""
 def refine_action(action: dict, context: str = "") -> dict:
-    """
-    使用 LLM 对 Router 的指令做参数优化（如将模糊指代改为具体实体名），返回优化后的 action。
-    若 context 为空或不需要优化，则原样返回 action。
-    """
 
     # 步骤 1: 快速短路检查 (Fast Fail)
     # [输入] action: {"action": "FINISH_AND_ANSWER", ...} 或 context: "" (空字符串)
@@ -190,10 +281,13 @@ def execute_action(
     context: str = "",
     *,
     refine: bool = True,
+    # Python 3.10+ 的“类型标注联合类型”写法：
+    # 表示 tools 这个参数可以是 dict 类型，也可以是 None（即允许缺省）；
+    # 等价于 Python 3.9 及之前写法：tools: Optional[dict] = None
     tools: dict | None = None,
 ) -> dict:
     """
-    执行 Router 给出的动作：可选参数优化后调用对应工具，返回原始结果。
+    # execute_action 根据 参数优化后的结果，执行对应的工具，并将工具执行的原始结果返回给后续处理节点。是连接决策与实际信息检索/操作的关键执行接口，支持可扩展的工具注入。
 
     参数:
         action: Router 返回的下一步动作，如 {"action": "keyword_search", "query": "..."}。
@@ -207,11 +301,11 @@ def execute_action(
             - 否则: {"done": False, "raw": str, "action_used": dict}
     """
 
-    # 边界检查
+    # 边界检查：确保 action 存在且为字典类型，以防 Router 输出出错或数据传递异常
     if not action or not isinstance(action, dict):
         return {"done": False, "raw": "", "action_used": {}}
     name = action.get("action", "")
-    # 如果没传 tools 参数，就用默认的占位工具
+    # 如果没传 tools 参数，就用默认的占位工具。如果传了，就用传入的工具。
     tool_map = tools if tools is not None else DEFAULT_TOOLS
 
     # 如果是“结束”指令，直接返回 done=True，不调用任何工具
@@ -225,24 +319,34 @@ def execute_action(
 
     # 可选步骤：参数优化 (Refine)
     # 如果 Router 给了个模糊的指令，这里会尝试修复它
-    to_run = refine_action(action, context) if refine else action
-    name = to_run.get("action", name) # 更新可能被修改过的 action 名（通常不应该变）
+    action_to_execute = refine_action(action, context) if refine else action
+    name = action_to_execute.get("action", name) # 更新可能被修改过的 action 名（通常不应该变）
 
     # 核心步骤：查找并执行工具
-    fn = tool_map.get(name)
-    if not callable(fn):
+    # 根据动作名称 name，从工具映射表 tool_map 中查找对应的可调用工具函数
+    # 根据tool_map的定义，tool_map是一个字典，key是工具名称，value是工具的实现函数
+    # DEFAULT_TOOLS = {
+    #     "keyword_search": _stub_keyword_search,     # 关键词检索，占位实现
+    #     "get_entity_info": _stub_get_entity_info,   # 查询实体详情，占位实现
+    #     "get_neighbors": _stub_get_neighbors,       # 查询实体邻居，占位实现
+    # }
+    tool = tool_map.get(name)
+    # 如果找不到该工具，或者 tool 不是可调用对象（即工具没实现/拼写出错），则直接返回错误提示，不进行后续执行逻辑
+    # 当 name 不在 tool_map 里 时，get(name) 会返回 None
+    if not callable(tool):
         return {
             "done": False,
-            "raw": f"[Executor] 未知工具: {name}",
-            "action_used": to_run,
+            "raw": f"[Executor] 未知工具: {name}",  # 返回“未知工具”作为原始输出
+            "action_used": action_to_execute,  # 记录尝试执行但未找到工具的 action 信息
         }
 
     # 根据不同的工具类型，提取对应的参数并调用函数
     # 这里是真正发生网络请求（如访问 Wikipedia）的地方
     if name == "keyword_search":
-        raw = fn(to_run.get("query", ""))
+        # tool是一个可调用对象，调用它并传入参数，返回工具执行的原始结果
+        raw = tool(action_to_execute.get("query", ""))
     elif name in ("get_entity_info", "get_neighbors"):
-        raw = fn(to_run.get("entity_name", ""))
+        raw = tool(action_to_execute.get("entity_name", ""))
     else:
         raw = "[Executor] 未实现的工具: " + name
 
@@ -251,7 +355,7 @@ def execute_action(
     return {
         "done": False,
         "raw": raw, # 工具返回的原始文本（通常很长）
-        "action_used": to_run, # 记录实际执行的动作（包含优化后的参数）
+        "action_used": action_to_execute, # 记录实际执行的动作（包含优化后的参数）
     }
 
 
