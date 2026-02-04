@@ -1,5 +1,30 @@
 """
 推理 Agent (Reasoner)：根据结构化证据图谱进行链式推理，给出基于证据的答案，与 Router、Compressor 配合使用。
+本 Agent 无工具调用，仅通过单轮 LLM 调用完成「问题 + 证据 → 推理过程 + 最终答案」的产出；禁止使用模型自带知识，要求 CoT 推理。
+
+整个 Agent 的运行过程：
+--------------------------------------------------------------------------------
+1. 图的 finish_path 节点调用 reason(question, evidence_graph)，传入当前问题与 state 中的 evidence_graph（由 Compressor 多轮合并后的结构化证据）。
+2. build_reasoner_prompt 用 question 和 evidence_graph（dict 转 JSON 字符串）填充 REASONER_PROMPT，得到完整 prompt。
+3. 构造 messages，reasoner_llm.invoke 得到 response；从 response 取 content 转为字符串。
+4. result = _parse_reasoning_and_answer(content)，将模型输出拆成 reasoning 与 answer。
+5. 返回 {"reasoning": result["reasoning"], "answer": result["answer"]}；图将该结果写入 state.answer、state.reasoning，作为本轮问答的最终答案与推理过程展示给用户。
+
+本文件中的方法（及作用）：
+--------------------------------------------------------------------------------
+- build_reasoner_prompt(question, evidence_graph_json) -> str
+  用当前问题（question）与结构化证据图谱（evidence_graph_json；dict 会转成 JSON 字符串，空时渲染为「（无）」）填充 REASONER_PROMPT，
+  得到送给 Reasoner LLM 的完整 prompt 字符串；供 reason 内部调用。
+
+- reason(question, evidence_graph_json) -> dict
+  主入口：用 build_reasoner_prompt 拼 prompt，构造 [SystemMessage(...), HumanMessage(prompt)]，调用 reasoner_llm.invoke；
+  从 response 取 content，用 _parse_reasoning_and_answer 解析，返回 {"reasoning": str, "answer": str}。
+  图的 finish_path 节点在 Executor 未直接给答案时调用本方法，将返回的 answer、reasoning 写入 state，作为最终输出。
+
+- _parse_reasoning_and_answer(text) -> dict
+  从 reasoner_llm 的 response.content（即 reason 调用 reasoner_llm.invoke 后得到的整段原始输出）中，
+  尽量分离「推理过程」与「最终答案」：优先按分隔符（如「答案：」「Answer:」等）切分；若无则取最后一行非空文本为 answer、其余为 reasoning；
+  无法分割则 reasoning 与 answer 均为整段。返回 {"reasoning": str, "answer": str}，供 reason 返回给图的 finish_path 节点。
 """
 import json
 import re
@@ -34,7 +59,7 @@ REASONER_PROMPT = """
 # temperature=0 非常重要，因为推理需要严谨和确定性，不需要发散和创意。
 reasoner_llm = ChatOpenAI(model=MODEL, temperature=0)
 
-
+# 构建推理 prompt，只需要填充用户问题和结构化证据图谱。
 def build_reasoner_prompt(question: str, evidence_graph_json: str | dict) -> str:
     """填充推理 prompt。evidence_graph_json 可为 dict（如 Compressor 产出合并后的图谱）或 JSON 字符串。"""
     # 如果传入的是字典对象（Python Dict），先序列化为 JSON 字符串
@@ -49,7 +74,7 @@ def build_reasoner_prompt(question: str, evidence_graph_json: str | dict) -> str
         evidence_graph_json=evidence_graph_json or "（无）",
     )
 
-
+# 核心方法, 用于将模型的回复，尽量分离为「推理过程」与「最终答案」。
 def _parse_reasoning_and_answer(text: str) -> dict:
     """
     从模型输出中尽量分离「推理过程」与「最终答案」。

@@ -1,5 +1,47 @@
 """
 记忆管理 Agent：负责多智能体协同中的记忆写入与召回，与 Router、Compressor 配合使用。
+本 Agent 无工具调用，仅通过单轮 LLM 调用完成「写入」与「召回」两条分支。
+
+整个 Agent 的运行过程：
+--------------------------------------------------------------------------------
+Member 有两条独立分支，由图的不同节点调用：
+
+【写入分支】流程结束后由图的 write_memory 节点调用：
+1. 图调用 write_memory(question, answer, key_evidence_trace)，传入本轮问题、最终答案、关键证据摘要。
+2. build_memory_write_prompt 填充 MEMORY_WRITE_PROMPT，得到 prompt。
+3. 构造 messages，member_llm.invoke 得到 response；从 response 取 content，strip 并去引号得到 fact。
+4. 返回 {"fact": fact}；图或外部将 fact 持久化到记忆库（如 Redis、向量库）。
+
+【召回分支】流程开始时由图的 recall 节点调用：
+1. 图调用 recall_memories(question, stored_facts)，传入当前问题与已存储记忆列表（或从记忆库取出的粗排结果）。
+2. 若 stored_facts 为空，直接返回 []，流程结束。
+3. build_memory_read_prompt 填充 MEMORY_READ_PROMPT，得到 prompt。
+4. 构造 messages，member_llm.invoke 得到 response；从 response 取 content。
+5. out = _extract_json(content)；若解析失败或非 dict，返回 []。
+6. 返回 list(out.get("relevant_facts", []))；图将该列表拼成 context_str，供后续 Router、Executor 等使用。
+
+本文件中的方法（及作用）：
+--------------------------------------------------------------------------------
+- build_memory_write_prompt(question, answer, key_evidence_trace) -> str
+  用用户问题、最终答案、使用过的关键证据（key_evidence_trace 为 list 时会转成多行字符串）填充 MEMORY_WRITE_PROMPT，
+  得到送给「写入」分支 LLM 的完整 prompt 字符串；供 write_memory 内部调用。
+
+- build_memory_read_prompt(question, stored_facts) -> str
+  用当前问题、已存储的记忆列表或字符串（stored_facts 为 list 时会转成多行字符串）填充 MEMORY_READ_PROMPT，
+  得到送给「召回」分支 LLM 的完整 prompt 字符串；供 recall_memories 内部调用。
+
+- write_memory(question, answer, key_evidence_trace) -> dict
+  「写入」分支主入口：用 build_memory_write_prompt 拼 prompt，构造 [SystemMessage(...), HumanMessage(prompt)]，调用 member_llm.invoke；
+  从 response 取 content，strip 并去掉首尾引号（若模型用引号包裹整句），返回 {"fact": str}。本函数不负责持久化，图/外部将 fact 写入长期记忆库。
+
+- recall_memories(question, stored_facts) -> list[str]
+  「召回」分支主入口：若 stored_facts 为空则直接返回 []；否则用 build_memory_read_prompt 拼 prompt，调用 member_llm.invoke，
+  从 response 取 content，用 _extract_json 解析，返回 out.get("relevant_facts", [])。图在流程开始时调用，将返回值作为 context_str 供 Router/Executor 使用。
+
+- _extract_json(text) -> dict | None
+  从什么内容里做 JSON 匹配：参数 text 是 member_llm 的 response.content，在 recall_memories 流程中即「召回」这一步 LLM 返回的整段原始输出。
+  匹配的内容是什么：抽出来并解析成 dict 的，是召回结果 JSON，形如 {"relevant_facts": ["与问题相关的记忆1", "与问题相关的记忆2"]}；
+  供 recall_memories 取 out.get("relevant_facts", []) 作为相关记忆列表返回。解析失败返回 None。
 """
 import json
 import re
@@ -50,7 +92,7 @@ MEMORY_READ_PROMPT = """
 # temperature=0 确保输出的稳定性，特别是对于 JSON 格式的输出至关重要。
 member_llm = ChatOpenAI(model=MODEL, temperature=0)
 
-
+# 构建写入记忆的提示词，只需要填充用户问题、最终答案和使用过的关键证据。
 def build_memory_write_prompt(
     question: str,
     answer: str,
@@ -69,7 +111,7 @@ def build_memory_write_prompt(
         key_evidence_trace=key_evidence_trace or "（无）",
     )
 
-
+# 构建召回记忆的提示词，只需要填充用户问题和已存储的事实。
 def build_memory_read_prompt(question: str, stored_facts: str | list) -> str:
     """填充召回记忆的 prompt。"""
     # 如果存储的事实是列表，拼接成多行字符串，并去除空行
@@ -82,7 +124,12 @@ def build_memory_read_prompt(question: str, stored_facts: str | list) -> str:
         stored_facts=stored_facts or "（无）",
     )
 
-
+# 主要用于recall_memories方法中，从模型生成的回复中抽取 JSON 块，这个json块的内容就是需要召回的记忆。
+# 召回时，模型的回复包含以下内容：
+# {
+#     "relevant_facts": ["与问题相关的记忆1", "与问题相关的记忆2"]
+# }
+# 其中，relevant_facts是与问题相关的记忆列表。
 def _extract_json(text: str) -> dict | None:
     """从模型输出中抽取 JSON，兼容 ```json ... ``` 或裸 JSON。"""
     # 边界检查：确保输入有效
@@ -91,17 +138,30 @@ def _extract_json(text: str) -> dict | None:
     text = text.strip()
 
     # 使用正则表达式尝试提取 JSON 代码块
-    # pattern 1: 匹配被 ```json ... ``` 包裹的内容
-    # pattern 2: 匹配最外层的花括号 { ... }
+    # 使用两个正则模式依次尝试提取 JSON 段落：
+    # 两个正则表达式分别匹配 markdown 代码块包裹和裸 JSON；
+    # 第一个为提取 ```json ... ``` 中内容(其实就是markdown语法中的代码快)（group(1)）
+    # 第二个直接全匹配大括号包围结构（group(0)），用于定位 JSON 片段
     for pattern in (r"```(?:json)?\s*([\s\S]*?)\s*```", r"\{[\s\S]*\}"):
+        # 这里用的是 Python 的正则表达式（re）语法：
+        # re.search 是 Python 的正则表达式库 re 中的一个函数，用于在字符串中搜索第一个匹配的子字符串。
+        # 它的参数包括两个：
+        # - pattern: 正则表达式模式字符串
+        # - text: 要搜索的字符串
+        # 返回值是一个 Match 对象，如果匹配成功，则返回一个 Match 对象，否则返回 None。
+        # Match 对象包含以下方法：
+        # - group(0): 返回整个匹配的字符串
+        # - group(1): 返回第一个捕获组的内容，所谓的捕获组，就是正则表达式中的括号()，用于捕获匹配的子字符串。
+        # - group(2): 返回第二个捕获组的内容，所谓的捕获组，就是正则表达式中的括号()，用于捕获匹配的子字符串。
+        # ... 以此类推
         match = re.search(pattern, text)
         if match:
-            # 如果匹配到 ```，取 group(1) 即代码块内容；否则取 group(0) 即整个匹配内容
+            # 如果匹配到 markdown 代码块，取代码块内容（group(1)）；否则取整个匹配内容（group(0)）
             raw = match.group(1) if "```" in pattern else match.group(0)
             try:
                 return json.loads(raw)
             except json.JSONDecodeError:
-                continue # 如果解析失败，尝试下一个正则模式
+                continue  # 如果解析失败，尝试下一个正则模式
 
     # 兜底方案：尝试直接解析整个文本
     try:
@@ -109,7 +169,15 @@ def _extract_json(text: str) -> dict | None:
     except json.JSONDecodeError:
         return None
 
-
+# write_memory：Member Agent 的「写入」分支，将本轮推理总结为一条可复用事实，供后续 RAG/召回使用。
+# 工作步骤（与下方代码一一对应）：
+# 1. 构建 Prompt：用 question、answer、key_evidence_trace 填充 MEMORY_WRITE_PROMPT，让模型把本轮问答蒸馏成一条事实。
+# 2. 构建消息列表：SystemMessage 约束「只输出一条事实句子」，HumanMessage 携带上述 prompt。
+# 3. 调用 Member 模型：member_llm.invoke(messages)，得到 response并从response中取出content，这个content就是模型生成的事实陈述。
+# 5. 针对content进行后处理：
+#   1. strip 去空白，去掉字符串两端的空白字符；
+#   2. 若模型用引号包裹整句（如 "事实内容"），去掉首尾引号。
+#   3. 返回：{"fact": str}，供图/外部写入长期记忆库；本函数不负责持久化，只负责生成 fact 文本。
 def write_memory(
     question: str,
     answer: str,
@@ -145,15 +213,28 @@ def write_memory(
         content = str(content)
 
     # 5. 后处理：清洗输出
+    # 期望的 fact 格式应为：
+    # 示例：
+    # 不被引号包裹：fact = "实体A的出生地是B; 实体B位于国家C。"
+    # 被引号包裹：fact = "'实体A的出生地是B; 实体B位于国家C。'"
+    # 即一句可独立理解、便于检索的事实性陈述（不宜带编号、解释、markdown）。
     fact = content.strip()
-    # 去掉可能的引号包裹，因为模型有时会很听话地输出 "事实内容"
+    # 如果fact被一对引号（单引号或双引号）包裹，则去掉两端的引号
     if (fact.startswith('"') and fact.endswith('"')) or (fact.startswith("'") and fact.endswith("'")):
         fact = fact[1:-1]
 
     # 6. 返回结果
     return {"fact": fact}
 
-
+# recall_memories：Member Agent 的「召回」分支，从已有记忆中筛选与当前问题相关的条目。
+# 工作步骤（与下方代码一一对应）：
+# 1. 构建 Prompt：用 question 和 stored_facts 填充 MEMORY_READ_PROMPT，让模型判断哪些记忆与回答当前问题相关。
+# 2. 构建消息列表：SystemMessage 约束「只输出合法 JSON」，HumanMessage 携带上述 prompt。
+# 3. 调用 Member 模型：member_llm.invoke(messages)，得到 response并从response中取出content，这个content就是模型生成的JSON。
+# 4. 针对content进行后处理：
+#   1. 抽取 JSON 块：_extract_json(content)，得到 JSON 结构。
+#   2. 校验与返回：确保返回的是 dict 且包含 "relevant_facts" 字段，否则返回空列表。
+#   3. 返回：list[str]，即与问题相关的记忆子集；解析失败时返回 []。
 def recall_memories(
     question: str,
     stored_facts: str | list[str],
@@ -190,7 +271,12 @@ def recall_memories(
     if not isinstance(content, str):
         content = str(content)
 
-    # 5. 解析 JSON
+    # 5. 从模型生成的回复中抽取 JSON 块，这个json块的内容就是需要召回的记忆。
+    # 召回时，模型的回复包含以下内容：
+    # {
+    #     "relevant_facts": ["与问题相关的记忆1", "与问题相关的记忆2"]
+    # }
+    # 其中，relevant_facts是与问题相关的记忆列表。
     out = _extract_json(content)
 
     # 6. 校验与返回

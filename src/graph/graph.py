@@ -1,6 +1,25 @@
 """
 多智能体编排图：使用 LangGraph 将 Router、Executor、Compressor、Reasoner、Member 串联为 HotpotQA 式检索-推理流程。
 
+图的结构设计（节点与边的流转）：
+--------------------------------------------------------------------------------
+节点（6 个）：
+  recall         - 召回记忆：从长期记忆库中取出与当前问题相关的事实，写入 state.context_str。
+  router         - 路由决策：根据问题、证据图谱、预算、已访问路径等，决策下一步动作（keyword_search / get_entity_info / get_neighbors / FINISH_AND_ANSWER），写入 state.action。
+  executor       - 工具执行：根据 action 调用工具，得到原始文本 raw_result；若为 FINISH_AND_ANSWER 则直接写 answer 并设 executor_done=True。
+  compressor     - 信息提炼：将 raw_result 提炼为 new_entities、new_relations，合并到 state.evidence_graph。
+  finish_path    - 收尾推理：若 Executor 已给答案则直接使用，否则调用 Reasoner 基于 evidence_graph 推理出 answer 与 reasoning。
+  write_memory   - 写入记忆：将本轮问题、答案、关键证据总结为一条事实 fact，写入 state.written_fact（持久化由调用方负责）。
+
+边的流转：
+  - 固定边：START → recall → router。
+  - 条件边（router 之后）：若 action 为 FINISH_AND_ANSWER → finish_path；否则 → executor。
+  - 条件边（executor 之后）：若 executor_done → finish_path；否则 → compressor。
+  - 条件边（compressor 之后）：若 budget <= 0 → finish_path；否则 → router（形成「router → executor → compressor → router」循环）。
+  - 固定边：finish_path → write_memory → END。
+
+即：入口为 recall → router，中间可能多轮「router → executor → compressor → router」，出口为 router/executor/compressor 任一指向 finish_path → write_memory → END。
+
 这个脚本的核心思想是模拟人类解决复杂问题的过程：
 1.  **回忆 (Recall)**: 首先，回想一下是否有相关的背景知识。
 2.  **规划 (Route)**: 然后，根据当前的知识和问题，决定下一步做什么（例如：搜索、查询实体信息）。
@@ -46,9 +65,10 @@ DEFAULT_MAX_BUDGET = 10.0
 
 
 # 定义整个流程的共享状态（State）。
-# TypedDict 使得状态的键有类型提示，total=False 表示所有键都是可选的。
-# 在 LangGraph 中，每个节点函数接收这个 state 字典，并返回一个字典来更新它。
-# LangGraph 会自动将返回的字典合并到主 state 中。
+# TypedDict 用于为状态（state）字典提供详细的类型提示与结构约束：它允许为每个键指定类型，提高代码的静态可读性和 IDE 自动补全能力。
+# 这里使用 total=False，意味着所有定义的键都是可选的（非必填）；各个流程节点可以只更新部分字段，无需提供完整 state 结构，有效支持 LangGraph 的增量状态合并机制。
+# 在 LangGraph 中，每个节点函数接收这个 state 字典，并返回一个字典来更新它。 LangGraph 会自动将返回的字典合并到主 state 中。
+# 这里定义了一个继承了 TypedDict 的类 AgentState，并指定 total=False，表示所有字段都是可选的
 class AgentState(TypedDict, total=False):
     """LangGraph 图状态：所有键可选，节点返回部分更新合并进 state。"""
     question: str  # 用户的原始问题
@@ -66,7 +86,11 @@ class AgentState(TypedDict, total=False):
     executor_done: bool  # Executor 是否已完成任务并直接给出答案
     answer: str  # 最终生成的答案
     reasoning: str | None  # 最终答案的推理过程
-    trace: list  # 完整的执行轨迹，用于调试和审计
+    # trace: 执行轨迹列表。每一项对应一轮「Router → Executor → Compressor」循环。
+    # 每项为一个 dict，由三节点依次补全：Router 写入 action、budget_after；
+    # Executor 在同一项上追加 result（done、raw_len、action_used）；Compressor 再追加 new_entities、new_relations。
+    # 用于调试、审计以及 _format_step_message 等人读的步骤摘要。
+    trace: list
     written_fact: str | None  # 本次任务结束后写入记忆的事实
 
 
@@ -613,18 +637,18 @@ if __name__ == "__main__":
         executor_refine=False, # 不进行参数优化
     )
     
-    # 打印结果
-    print("answer:", out["answer"])
-    print("trace steps:", len(out["trace"]))
-    print("evidence_graph entities:", len(out["evidence_graph"].get("entities") or []))
-    if out.get("written_fact"):
-        print("written_fact:", out["written_fact"][:200])
-    # 每一步的流转与具体消息内容
-    if out.get("flow"):
-        print("\n--- 节点流转 flow ---")
-        print(" -> ".join(out["flow"]))
-    if out.get("steps"):
-        print("\n--- 每步详情（具体消息）---")
-        for i, s in enumerate(out["steps"], 1):
-            print(f"\n--- 第 {i} 步 ---")
-            print(_format_step_message(s))
+    # # 打印结果
+    # print("answer:", out["answer"])
+    # print("trace steps:", len(out["trace"]))
+    # print("evidence_graph entities:", len(out["evidence_graph"].get("entities") or []))
+    # if out.get("written_fact"):
+    #     print("written_fact:", out["written_fact"][:200])
+    # # 每一步的流转与具体消息内容
+    # if out.get("flow"):
+    #     print("\n--- 节点流转 flow ---")
+    #     print(" -> ".join(out["flow"]))
+    # if out.get("steps"):
+    #     print("\n--- 每步详情（具体消息）---")
+    #     for i, s in enumerate(out["steps"], 1):
+    #         print(f"\n--- 第 {i} 步 ---")
+    #         print(_format_step_message(s))
