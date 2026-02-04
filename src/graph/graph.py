@@ -90,6 +90,11 @@ class AgentState(TypedDict, total=False):
     # 每项为一个 dict，由三节点依次补全：Router 写入 action、budget_after；
     # Executor 在同一项上追加 result（done、raw_len、action_used）；Compressor 再追加 new_entities、new_relations。
     # 用于调试、审计以及 _format_step_message 等人读的步骤摘要。
+
+    # 这里没有用框架的自动合并功能，而是手动实现了合并逻辑
+    # 如果要用框架的自添加功能，可以这样写： trace: Annotated[list, operator.add]
+    # 使用 Annotated[list, operator.add] 告诉 LangGraph：
+    # 当收到新值时，不要覆盖，而是执行 list1 + list2
     trace: list
     written_fact: str | None  # 本次任务结束后写入记忆的事实
 
@@ -205,6 +210,7 @@ def node_router(state: AgentState) -> dict:
         budget = 0  # 预算不能为负
         
     # 记录本次决策和预算变化到 trace 中
+    # 这里将一轮循环定义为trace中的一条记录，而Compressor、Executor节点只负责更新和替换当前trace的最后一项的部分字段
     trace.append({"action": action, "budget_after": budget})
 
     # 返回更新后的 state 部分：动作、新预算、更新后的 trace
@@ -234,9 +240,38 @@ def node_executor(state: AgentState) -> dict:
         tools=tools if tools is not None else DEFAULT_TOOLS,
     )
     
-    # 更新 trace，加入执行结果的摘要（是否完成、原始结果长度等）
-    # trace[:-1] 表示除了最后一项（刚加入的决策）之外的所有项
-    # dict(trace[-1], ...) 表示在最后一项的基础上增加新的键值对
+    # 这段代码的作用是更新 trace（执行轨迹），将本轮 Executor 执行阶段的关键信息补充到 trace 的当前 step（即 trace 最后一项）中。
+    # 解释如下：
+    # - trace 是一个字典列表，每一项都是字典，代表一次 Route → Execute → Compress 的完整决策-执行过程的一轮（step）。
+    # 形如：
+    # [
+    #         {
+    #             "action": {
+    #                 "action": "keyword_search",
+    #                 "query": "Inception"
+    #             },
+    #             "budget_after": 9,
+    #             "result": {
+    #                 "done": false,
+    #                 "raw_len": 55,
+    #                 "action_used": {
+    #                     "action": "keyword_search",
+    #                     "query": "Inception"
+    #                 }
+    #             },
+    #             "new_entities": 3,
+    #             "new_relations": 2
+    #         },
+    #         ...
+    #     ]
+    # - 在 Router 节点，每一轮都会往 trace 追加一个字典，内容有 action（决策）和 budget_after（预算变动）。
+    # - 此节点（Executor）刚刚执行完动作，需要把动作的执行结果摘要（result）合并补充到 trace 最后一项。
+    # - trace[:-1] 表示保留前面所有的步骤（不变）。
+    # - dict(trace[-1], result={...}) 表示在 trace 的最后一项基础上扩充新的 key（result），其值为若干关键信息：
+    #   - "done": 本轮动作是否已经拿到最终答案/可以结束流程（布尔型）。
+    #   - "raw_len": 执行工具获得的原始信息长度（字符串长度，用于度量）。
+    #   - "action_used": 实际被执行的 action 内容（可能因为 refine/修正发生变化），方便追踪、审计。
+    # - 最终 trace 被更新为“除了最后一项外都原样保留，最后一项为新合并的数据”。
     trace = trace[:-1] + [dict(trace[-1], result={
         "done": result.get("done"),
         "raw_len": len(result.get("raw") or ""),
