@@ -540,6 +540,8 @@ def _log_run_to_execution_log(
         execution_logger.info(f"--- 第 {i} 步 ---\n" + _format_step_message(s))
     execution_logger.info("======== 图执行结束 ========")
     execution_logger.info(f"answer: {final.get('answer') or ''}")
+    execution_logger.info(f"最终状态：{json.dumps(final, ensure_ascii=False, indent=2, default=str)}")
+
 
 
 def _format_step_message(step: dict, max_preview: int = 200) -> str:
@@ -626,4 +628,3 @@ if __name__ == "__main__":
         for i, s in enumerate(out["steps"], 1):
             print(f"\n--- 第 {i} 步 ---")
             print(_format_step_message(s))
-
