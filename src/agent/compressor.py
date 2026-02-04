@@ -1,5 +1,5 @@
 """
-共享消息压缩 Agent：将 Executor 返回的原始文本（raw_result）压缩为结构化的证据图谱更新（new_entities、new_relations），
+共享消息压缩 Agent(非结构化信息的结构化清洗与提炼)：将 Executor 返回的原始文本（raw_result）压缩为结构化的证据图谱更新（new_entities、new_relations），
 供图合并到 evidence_graph，并供 Router 等后续环节使用。本 Agent 无工具调用，仅通过单轮 LLM 调用完成 ETL 式信息提炼。
 
 整个 Agent 的运行过程：
