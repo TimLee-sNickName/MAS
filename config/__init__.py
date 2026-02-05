@@ -9,11 +9,11 @@
 from .root_path import PROJECT_ROOT
 from .logger import LOG_DIR, LOG_FILE_PATH, logger
 from .execution_logger import execution_logger, EXECUTION_LOG_PATH
-from .env import MODEL, OPENAI_BASE_URL, OPENAI_API_KEY
+from .env import MODEL, OPENAI_BASE_URL, OPENAI_API_KEY, NO_PROXY
 
 import os
 # 只针对内网不走代理
-os.environ['NO_PROXY'] = '10.25.226.1'
+os.environ['NO_PROXY'] = NO_PROXY
 
 __all__ = [
     "PROJECT_ROOT",
