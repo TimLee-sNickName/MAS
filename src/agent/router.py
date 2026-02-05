@@ -46,56 +46,76 @@ import init_path  # noqa: F401
 from config import MODEL
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
+from src.tools import TOOL_SCHEMAS
 
 # ---------------------------------------------------------------------------
-# 自研 Function Call：工具 Schema（用于 Prompt 与校验）
+# 自研 Function Call：工具来自 src.tools，Router 仅增加收尾动作 FINISH_AND_ANSWER
 # ---------------------------------------------------------------------------
-ROUTER_TOOL_SCHEMAS = [
-    {
-        "name": "keyword_search",
-        "description": "使用关键词检索。成本 1.0。适合查找专有名词、标题等。",
-        "params": [{"name": "query", "type": "str", "required": True}],
-    },
-    {
-        "name": "get_entity_info",
-        "description": "获取实体详细页面信息。成本 3.0。信息最全但较贵，预算紧张时慎用。",
-        "params": [{"name": "entity_name", "type": "str", "required": True}],
-    },
-    {
-        "name": "get_neighbors",
-        "description": "获取该实体连接的其他实体列表。成本 0.5。适合多跳推理、桥接两个实体。",
-        "params": [{"name": "entity_name", "type": "str", "required": True}],
-    },
-    {
-        "name": "FINISH_AND_ANSWER",
-        "description": "当已有足够信息可回答问题时的收尾动作。成本 0。调用时请传入你的最终答案（若可推断）。",
-        "params": [{"name": "answer", "type": "str", "required": False}],
-    },
-]
+# 收尾动作：非工具，仅用于结束流程并提交答案
+FINISH_AND_ANSWER_SCHEMA = {
+    "name": "FINISH_AND_ANSWER",
+    "description": "当已有足够信息可回答问题时的收尾动作。成本 0。调用时请传入你的最终答案（若可推断）。",
+    "params": [{"name": "answer", "type": "str", "required": False}],
+}
+
+# Router 使用的完整 Schema = 工具（来自 tools） + 收尾动作
+ROUTER_TOOL_SCHEMAS = list(TOOL_SCHEMAS) + [FINISH_AND_ANSWER_SCHEMA]
 
 # 允许 Router 可选择的所有动作名称集合（用于校验 action 合法性）
 # 使用集合（set）而不是列表，因为集合中的元素不重复，且查找速度更快
 ALLOWED_ACTIONS = {s["name"] for s in ROUTER_TOOL_SCHEMAS}
 
-# 构造 Router 提示词中的工具说明文本 tools_description
-def _format_tools_for_prompt() -> str:
-    """
-    将工具 Schema 格式化为 Prompt 中的说明文本。
-    输出：
-        - keyword_search(query): 使用关键词检索。成本 1.0。适合查找专有名词、标题等。
-        - get_entity_info(entity_name): 获取实体详细页面信息。成本 3.0。信息最全但较贵，预算紧张时慎用。
-        - get_neighbors(entity_name): 获取该实体连接的其他实体列表。成本 0.5。适合多跳推理、桥接两个实体。
-        - FINISH_AND_ANSWER(answer): 当已有足够信息可回答问题时的收尾动作。成本 0。调用时请传入你的最终答案（若可推断）。
-    """
-    lines = []
-    # 1. 遍历每一个工具定义
+# 输出格式中参数名的占位文案（用于生成 Prompt 中的示例）
+_PARAM_PLACEHOLDERS = {
+    "query": "你的查询词",
+    "entity_name": "实体名",
+    "answer": "你的最终答案（可为空）",
+}
+
+# 构造 Router 提示词中的{tools_description}（均来自 ROUTER_TOOL_SCHEMAS）
+# 返回值：
+# - 多行字符串，每行描述一个工具，具体为：
+#   - keyword_search(query): 使用关键词检索。成本 1.0。适合查找专有名词、标题等。
+#   - get_entity_info(entity_name): 获取实体详细页面信息。成本 3.0。信息最全但较贵，预算紧张时慎用。
+#   - get_neighbors(entity_name): 获取该实体连接的其他实体列表。成本 0.5。适合多跳推理、桥接两个实体。
+#   - FINISH_AND_ANSWER(answer): 当已有足够信息可回答问题时的收尾动作。成本 0。调用时请传入你的最终答案（若可推断）。
+def _format_tools_description_for_prompt() -> str:
+    """将 ROUTER_TOOL_SCHEMAS 格式化为 Prompt 中的工具说明文本。"""
+    lines = []  # 用于逐行存放每个工具说明的字符串
     for s in ROUTER_TOOL_SCHEMAS:
-        # 2. 提取参数名：把 [{"name": "query",...}] 变成 "query"
-        # 如果有多个参数，会变成 "param1, param2"
+        # 取出当前工具 schema 中所有参数的名称，并拼接成用逗号分隔的参数字符串
         param_str = ", ".join(p["name"] for p in s["params"])
-        # 3. 拼凑格式： "- 工具名(参数名): 描述"
+        # 格式化为 "- 工具名(参数1, 参数2): 描述" 这样的说明行
         lines.append(f"- {s['name']}({param_str}): {s['description']}")
-    # 4. 用换行符把所有行连起来
+    # 用换行将所有工具说明拼接成完整的多行字符串，返回用于路由Agent提示词
+    return "\n".join(lines)
+
+# 构造 Router 提示词中的{tools_output_format}（均来自 ROUTER_TOOL_SCHEMAS）
+# 返回值：
+# - 多行字符串，每行描述一个动作的输出格式，形如：
+#   - keyword_search: { "action": "...", "query": "..." }
+#   - get_entity_info: { "action": "...", "entity_name": "..." }
+#   - FINISH_AND_ANSWER: { "action": "...", "answer": "..." }
+#   ...
+def _format_tools_output_format_section() -> str:
+    """
+    根据 ROUTER_TOOL_SCHEMAS 生成「输出格式」示例行，与工具定义一致。
+    这个函数会遍历 Router 支持的所有动作（包括工具和 FINISH_AND_ANSWER），
+    对每个动作拼出标准的 JSON 字段格式示例，用于拼入 prompt，方便引导大模型输出结构化响应。
+    """
+    lines = []  # 存放每个工具/动作的输出格式字符串
+    for s in ROUTER_TOOL_SCHEMAS:
+        # 初始化本动作/工具的字段列表，第一个永远是 action
+        parts = [f'"action": "{s["name"]}"']
+        # 遍历当前工具/动作的参数
+        for p in s["params"]:
+            # 取参数名的示例占位文案，如"你的查询词"，若无则用 "..." 兜底
+            ph = _PARAM_PLACEHOLDERS.get(p["name"], "...")
+            # 按 JSON 格式拼参数名及示例
+            parts.append(f'"{p["name"]}": "{ph}"')
+        # 合成带参数说明的字符串，形如 - keyword_search: { "action": "...", "query": "..." }
+        lines.append(f"- {s['name']}: {{ {', '.join(parts)} }}")
+    # 多行拼接，作为 prompt 的输出格式部分返回
     return "\n".join(lines)
 
 
@@ -124,10 +144,7 @@ ROUTER_PROMPT = """
 
 输出格式（必须严格遵守）：
 请只输出一个 JSON 对象，不要其他说明或 markdown。根据你选择的工具，格式如下之一：
-- keyword_search: {{"action": "keyword_search", "query": "你的查询词"}}
-- get_entity_info: {{"action": "get_entity_info", "entity_name": "实体名"}}
-- get_neighbors: {{"action": "get_neighbors", "entity_name": "实体名"}}
-- FINISH_AND_ANSWER: {{"action": "FINISH_AND_ANSWER", "answer": "你的最终答案（可为空）"}}
+{tools_output_format}
 """
 
 
@@ -209,7 +226,7 @@ def build_router_prompt(
     remaining_budget: float,
     visited_pages: str | list,
 ) -> str:
-    """根据当前状态填充 ROUTER_PROMPT。"""
+    """根据当前状态填充 ROUTER_PROMPT；工具说明与输出格式均来自 ROUTER_TOOL_SCHEMAS。"""
     if isinstance(entities, dict):
         entities = json.dumps(entities, ensure_ascii=False)
     if isinstance(visited_pages, list):
@@ -219,7 +236,8 @@ def build_router_prompt(
         entities=entities,
         remaining_budget=remaining_budget,
         visited_pages=visited_pages,
-        tools_description=_format_tools_for_prompt(),
+        tools_description=_format_tools_description_for_prompt(),
+        tools_output_format=_format_tools_output_format_section(),
     )
 
 # 调用Router Agent，返回下一步动作的 JSON。
