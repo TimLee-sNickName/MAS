@@ -10,8 +10,8 @@
   recall         - 召回记忆：从长期记忆库中取出与当前问题相关的事实，写入 state.context_str。
   router         - 路由决策：根据问题、证据图谱、预算、已访问路径等，决策下一步动作（keyword_search / get_entity_info / get_neighbors / FINISH_AND_ANSWER），写入 state.action。
   executor       - 工具执行：根据 action 调用工具，得到工具输出文本 tool_output；若为 FINISH_AND_ANSWER 则直接写 answer 并设 executor_done=True。
-  compressor     - 信息提炼：将 tool_output 提炼为 new_entities、new_relations，合并到 state.evidence_graph。
-  finish_path    - 收尾推理：若 Executor 已给答案则直接使用，否则调用 Reasoner 基于 evidence_graph 推理出 answer 与 reasoning。
+  compressor     - 信息提炼：将 tool_output 提炼为 new_entities、new_relations，合并到 state.knowledge_graph。
+  finish_path    - 收尾推理：若 Executor 已给答案则直接使用，否则调用 Reasoner 基于 knowledge_graph 推理出 answer 与 reasoning。
   write_memory   - 写入记忆：将本轮问题、答案、关键证据总结为一条事实 fact，写入 state.written_fact（持久化由调用方负责）。
 
 边的流转：
@@ -77,7 +77,7 @@ class AgentState(TypedDict, total=False):
     use_memory: bool  # 是否启用记忆功能
     executor_refine: bool  # 是否让 Executor 优化工具参数
     context_str: str  # 当前的上下文信息，通常由 Recall 节点生成
-    evidence_graph: dict  # 核心数据结构：知识图谱，存储实体和关系
+    knowledge_graph: dict  # 核心数据结构：知识图谱，存储实体和关系
     visited_pages: list[str]  # 记录已访问的页面/实体，避免重复工作
     budget: float  # 当前剩余预算
     action: dict  # Router 节点决策出的当前动作
@@ -103,12 +103,12 @@ class AgentState(TypedDict, total=False):
 # ---------------------------------------------------------------------------
 # 辅助函数：从知识图谱中提取实体摘要，供 Router 智能体使用。
 # 入参是证据图谱，也就是State中的entities字段，返回一个字典，代表实体的摘要
-def _entities_for_router(evidence_graph: dict) -> dict:
+def _entities_for_router(knowledge_graph: dict) -> dict:
     """
     从完整的证据图谱中提取一个简化的实体摘要，供 Router 智能体使用。
     Router 不需要知道图谱的全部细节，只需要知道已经发现了哪些实体及其基本属性，以便做出决策。
     """
-    entities = evidence_graph.get("entities") or []
+    entities = knowledge_graph.get("entities") or []
     out = {}
     for e in entities:
         # 处理实体可能是字典或字符串的情况
@@ -122,15 +122,15 @@ def _entities_for_router(evidence_graph: dict) -> dict:
             out[str(e)] = {}
     return out
 
-# 辅助函数：将 Compressor 节点从原始文本中提炼出的新实体和新关系，合并到主证据图谱中，用于更新State中的evidence_graph字段
-def _merge_evidence(evidence_graph: dict, new_entities: list, new_relations: list) -> dict:
+# 辅助函数：将 Compressor 节点从原始文本中提炼出的新实体和新关系，合并到主证据图谱中，用于更新State中的knowledge_graph字段
+def _merge_evidence(knowledge_graph: dict, new_entities: list, new_relations: list) -> dict:
     """
     将 Compressor 节点从原始文本中提炼出的新实体和新关系，合并到主证据图谱中。
     这个函数确保了知识的累积，避免重复添加已知实体。
     """
     # 深拷贝以避免修改原始 state 中的列表
-    entities = list(evidence_graph.get("entities") or [])
-    relations = list(evidence_graph.get("relations") or [])
+    entities = list(knowledge_graph.get("entities") or [])
+    relations = list(knowledge_graph.get("relations") or [])
     
     # 创建一个集合来快速查找已存在的实体名称，提高效率
     seen_names = {e.get("name") for e in entities if isinstance(e, dict) and e.get("name")}
@@ -187,13 +187,13 @@ def node_router(state: AgentState) -> dict:
     决定下一步应该执行什么动作（如搜索、查询实体等）。
     """
     question = state.get("question") or ""
-    evidence_graph = state.get("evidence_graph") or {"entities": [], "relations": []}
+    knowledge_graph = state.get("knowledge_graph") or {"entities": [], "relations": []}
     visited_pages = state.get("visited_pages") or []
     budget = state.get("budget") or state.get("max_budget") or DEFAULT_MAX_BUDGET
     trace = list(state.get("trace") or [])
 
     # 为 Router 准备它需要的信息：当前已知的实体
-    entities = _entities_for_router(evidence_graph)
+    entities = _entities_for_router(knowledge_graph)
     
     # 调用 Router 智能体的核心逻辑，获取下一步动作
     action = get_next_action(
@@ -317,7 +317,7 @@ def node_compressor(state: AgentState) -> dict:
     """
     question = state.get("question") or ""
     tool_output = state.get("tool_output") or ""
-    evidence_graph = state.get("evidence_graph") or {"entities": [], "relations": []}
+    knowledge_graph = state.get("knowledge_graph") or {"entities": [], "relations": []}
     trace = list(state.get("trace") or [])
 
     # 调用 Compressor 智能体的核心逻辑进行信息提炼
@@ -326,7 +326,7 @@ def node_compressor(state: AgentState) -> dict:
     new_relations = compressed.get("new_relations") or []
     
     # 将提炼出的新知识合并到主证据图谱中
-    evidence_graph = _merge_evidence(evidence_graph, new_entities, new_relations)
+    knowledge_graph = _merge_evidence(knowledge_graph, new_entities, new_relations)
     
     # 更新 trace，记录本次提炼出的实体和关系数量
     # 这里的写法等价于给trace的最后一项添加new_entities和new_relations字段
@@ -336,7 +336,7 @@ def node_compressor(state: AgentState) -> dict:
 
     # 返回更新后的 state 部分：更新后的证据图谱和 trace
     return {
-        "evidence_graph": evidence_graph,
+        "knowledge_graph": knowledge_graph,
         "trace": trace,
     }
 
@@ -349,7 +349,7 @@ def node_finish_path(state: AgentState) -> dict:
     """
     question = state.get("question") or ""
     action = state.get("action") or {}
-    evidence_graph = state.get("evidence_graph") or {"entities": [], "relations": []}
+    knowledge_graph = state.get("knowledge_graph") or {"entities": [], "relations": []}
     answer = (state.get("answer") or "").strip()
 
     # 场景1: 如果 Executor 已经给出了答案，直接使用
@@ -358,8 +358,8 @@ def node_finish_path(state: AgentState) -> dict:
         if action.get("action") == "FINISH_AND_ANSWER":
             answer = (action.get("answer") or "").strip()
         # 场景3: 如果有证据图谱，调用 Reasoner 进行最终推理
-        if not answer and (evidence_graph.get("entities") or evidence_graph.get("relations")):
-            res = reason(question, evidence_graph)
+        if not answer and (knowledge_graph.get("entities") or knowledge_graph.get("relations")):
+            res = reason(question, knowledge_graph)
             answer = (res.get("answer") or "").strip()
             reasoning = res.get("reasoning") or ""
         else:
@@ -383,7 +383,7 @@ def node_write_memory(state: AgentState) -> dict:
     """
     question = state.get("question") or ""
     answer = state.get("answer") or ""
-    evidence_graph = state.get("evidence_graph") or {}
+    knowledge_graph = state.get("knowledge_graph") or {}
     use_memory = state.get("use_memory", True)
 
     written_fact = None
@@ -394,7 +394,7 @@ def node_write_memory(state: AgentState) -> dict:
             question=question,
             answer=answer,
             # 将证据图谱序列化为字符串，并截断以节省空间
-            key_evidence_trace=json.dumps(evidence_graph, ensure_ascii=False)[:2000],
+            key_evidence_trace=json.dumps(knowledge_graph, ensure_ascii=False)[:2000],
         )
         written_fact = written.get("fact") or ""
         
@@ -471,6 +471,7 @@ def build_graph() -> CompiledStateGraph[AgentState, AgentState, dict, dict]:
     graph.add_edge("recall", "router")  # recall 之后，进入 router
 
     # 条件边：根据 state 动态决定下一步
+    # 这三个节点都有条件边，因为这三个节点都有可能结束流程，所以需要判断是否该结束流程
     # 从 router 出发，route_after_router函数决定下一步走向，最后一个参数是映射字典，将返回值映射为节点名
     graph.add_conditional_edges("router", route_after_router, {"finish_path": "finish_path", "executor": "executor"})
 
@@ -523,7 +524,7 @@ def run(
         "use_memory": use_memory,
         "executor_refine": executor_refine,
         "context_str": "",
-        "evidence_graph": {"entities": [], "relations": []},
+        "knowledge_graph": {"entities": [], "relations": []},
         "visited_pages": [],
         "budget": max_budget,
         "trace": [],
@@ -575,7 +576,7 @@ def run(
     return {
         "answer": final.get("answer") or "（根据当前证据无法得到确切答案）",
         "reasoning": final.get("reasoning"),
-        "evidence_graph": final.get("evidence_graph") or {},
+        "knowledge_graph": final.get("knowledge_graph") or {},
         "trace": final.get("trace") or [],
         "written_fact": final.get("written_fact"),
         "flow": flow,
@@ -693,7 +694,7 @@ def _format_step_message(step: dict, max_preview: int = 200) -> str:
 
     elif node == "compressor":
         # 【压缩节点】：核心关注知识图谱的变化（新增了多少实体/关系 vs 总数）
-        eg = updates.get("evidence_graph") or {}
+        eg = updates.get("knowledge_graph") or {}
         entities = eg.get("entities") or []
         relations = eg.get("relations") or []
         
@@ -704,7 +705,7 @@ def _format_step_message(step: dict, max_preview: int = 200) -> str:
         new_r = trace[-1].get("new_relations", 0) if trace else 0
         
         output.append(f"  new_entities: {new_e}, new_relations: {new_r}")
-        output.append(f"  evidence_graph: entities={len(entities)}, relations={len(relations)}")
+        output.append(f"  knowledge_graph: entities={len(entities)}, relations={len(relations)}")
 
     elif node == "finish_path":
         # 【结束节点】：核心关注最终答案 (answer) 和推理过程 (reasoning)
@@ -748,23 +749,7 @@ if __name__ == "__main__":
         question=q,
         stored_facts=None,  # 不使用长期记忆
         tools=tools,        # 从数据集中第一条的 context 进行关键词检索
-        max_budget=10.0,    # 设置预算
+        max_budget=1.0,    # 设置预算
         use_memory=False,   # 不写入记忆
         executor_refine=False,  # 不进行参数优化
     )
-    
-    # # 打印结果
-    # print("answer:", out["answer"])
-    # print("trace steps:", len(out["trace"]))
-    # print("evidence_graph entities:", len(out["evidence_graph"].get("entities") or []))
-    # if out.get("written_fact"):
-    #     print("written_fact:", out["written_fact"][:200])
-    # # 每一步的流转与具体消息内容
-    # if out.get("flow"):
-    #     print("\n--- 节点流转 flow ---")
-    #     print(" -> ".join(out["flow"]))
-    # if out.get("steps"):
-    #     print("\n--- 每步详情（具体消息）---")
-    #     for i, s in enumerate(out["steps"], 1):
-    #         print(f"\n--- 第 {i} 步 ---")
-    #         print(_format_step_message(s))

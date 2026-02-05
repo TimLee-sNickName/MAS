@@ -1,6 +1,6 @@
 """
 共享消息压缩 Agent(非结构化信息的结构化清洗与提炼)：将 Executor 返回的原始文本（raw_result）压缩为结构化的证据图谱更新（new_entities、new_relations），
-供图合并到 evidence_graph，并供 Router 等后续环节使用。本 Agent 无工具调用，仅通过单轮 LLM 调用完成 ETL 式信息提炼。
+供图合并到 knowledge_graph，并供 Router 等后续环节使用。本 Agent 无工具调用，仅通过单轮 LLM 调用完成 ETL 式信息提炼。
 
 整个 Agent 的运行过程：
 --------------------------------------------------------------------------------
@@ -9,7 +9,7 @@
 3. 构造 messages，compressor_llm.invoke 得到 response；从 response 取 content 转为字符串。
 4. out = _extract_json(content)。若解析失败或非 dict，返回 {"new_entities": [], "new_relations": []}。
 5. 否则返回 {"new_entities": out.get("new_entities", []), "new_relations": out.get("new_relations", [])}。
-6. 图将返回的 new_entities、new_relations 合并到 state 的 evidence_graph 中，再进入下一轮 Router 或进入 finish_path；Router 依赖更新后的 evidence_graph 做下一步决策。
+6. 图将返回的 new_entities、new_relations 合并到 state 的 knowledge_graph 中，再进入下一轮 Router 或进入 finish_path；Router 依赖更新后的 knowledge_graph 做下一步决策。
 
 本文件中的方法（及作用）：
 --------------------------------------------------------------------------------
@@ -20,7 +20,7 @@
 - compress_messages(question, raw_search_results) -> dict
   主入口：用 build_compressor_prompt 拼 prompt，构造 [SystemMessage(...), HumanMessage(prompt)]，调用 compressor_llm.invoke；
   从 response 取 content，用 _extract_json 解析。若解析成功则返回 {"new_entities": out.get("new_entities", []), "new_relations": out.get("new_relations", [])}；
-  若解析失败则返回 {"new_entities": [], "new_relations": []}。图的 Compressor 节点将返回值合并到 evidence_graph，供后续 Router、Reasoner 使用。
+  若解析失败则返回 {"new_entities": [], "new_relations": []}。图的 Compressor 节点将返回值合并到 knowledge_graph，供后续 Router、Reasoner 使用。
 
 - _extract_json(text) -> dict | None
   从什么内容里做 JSON 匹配：参数 text 是 compressor_llm 的 response.content，即 compress_messages 调用 compressor_llm.invoke 后得到的整段原始输出。

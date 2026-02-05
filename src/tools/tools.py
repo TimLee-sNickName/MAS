@@ -30,6 +30,7 @@ TOOL_SCHEMAS = [
     },
 ]
 
+# 这里cost的作用仅仅是用来计算预算的，而不是用来交给模型理解的
 TOOL_COSTS = {
     "keyword_search": 1.0,
     "get_entity_info": 3.0,

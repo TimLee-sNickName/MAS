@@ -26,8 +26,22 @@ def _execution_only(record):
     return record["extra"].get("execution") is True
 
 # --- 3. 添加日志接收器 (The Sink) ---
-# logger.add 相当于给 Loguru 增加一个“出水口”（Sink）。
-# 这里我们专门配置了一个只接收“图执行日志”的出水口。
+# 
+# 关于 Loguru 的“Sink”：
+# - Sink（下游出口/存储目标）代表日志的输出目的地，可以是文件、终端、网络、函数等。每个 sink 决定日志如何、何时和向哪里输出。
+# - logger.add(...) 用于注册 sink，并指定过滤（filter）、格式（format）、轮转、保留等策略。所有日志（无论通过哪个 logger/bind 发出）都会流经 main logger 管理的所有 sink，每条日志被遍历过滤、各自决定是否收录。
+#
+# 关于 logger 和 logger.bind 的关系：
+# - loguru.logger 是全局 Logger 对象，是 sink 注册和日志分发的“中心”，所有 sink 都要通过 logger.add(...) 注册到它上面。这确保日志输出的全局统一管理。
+# - logger.bind(...) 不会注册新的 sink，它只是生成一个新的“带上下文标签”的 logger 副本。这种副本每次输出日志时自动附带给定的 extra（如 execution=True），但 sink 依然挂载在原 logger 上。
+# - 所有 logger/bind 派生出来的对象，日志最终都由主 logger 的 sink 系统统一接管和分发。sink 仅属于 logger “主干”，所有消息会先流向 logger 再分流到各个 sink。
+# 
+# 综上：
+# - 创建 execution_logger = logger.bind(execution=True) 后，你用 execution_logger.info("...") 发出的日志，都会自动多携带 {"execution": True}。
+# - 上面通过 logger.add(...) 注册的带过滤器的 sink 能识别这个标签，只收下 execution=True 的日志，其他 sink 配合相反的过滤条件可以忽略这些日志。
+# - 即：sink 控制“输出目的地”和选择/格式化（所有 logger 都要经过这些 sink），而 logger.bind 只是“打一个额外标签”。
+# 
+# 一句话总结：所有 sink 必须通过主 logger.add(...) 增加、统一管理，而 logger.bind 仅用于动态为日志加额外的上下文标签，实现日志分流与隔离。
 logger.add(
     EXECUTION_LOG_PATH,             # 1. 写入目标文件路径
     filter=_execution_only,         # 2. 挂载过滤器：只有通过 _execution_only 检查的日志才能进来
@@ -38,15 +52,7 @@ logger.add(
     level="INFO",                   # 7. 级别：只记录 INFO 及以上级别
 )
 
-# --- 4. 生成专用 Logger 对象 (The Key) ---
-# 核心原理：Contextual Logging (上下文日志)
-# logger.bind() 会创建一个新的 logger 实例（execution_logger）。
-# 这个新实例发出的每一条日志，都会自动携带 {"execution": True} 这个隐形标签 (extra context)。
-#
-# 工作流总结：
-# 1. 你调用 execution_logger.info("开始思考")
-# 2. Loguru 自动给这条消息贴上 extra={"execution": True}
-# 3. 消息流经所有 Sink
-# 4. 到达上面配置的 Sink 时，_execution_only 发现标签为 True -> ✅ 写入 graph_execution.log
-# 5. 到达其他普通 Sink (如 runtime.log 的配置) 时，如果那边有反向过滤 -> ❌ 忽略
+# logger 本身是一个 Loguru logger 对象（不是函数，而是 loguru.logger，具备方法 info/debug/warning 等）。
+# logger.bind(...) 会返回一个“新的 logger 对象”（是 logger 的“副本”、不是 in-place 修改），这个新对象会自动携带额外的上下文（extra 参数）。
+# 原 logger 仍然可用于普通日志，新 logger（execution_logger）适合专门用于打带 execution=True 的流程日志，二者互不干扰。
 execution_logger = logger.bind(execution=True)
