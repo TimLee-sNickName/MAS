@@ -9,8 +9,8 @@
 节点（6 个）：
   recall         - 召回记忆：从长期记忆库中取出与当前问题相关的事实，写入 state.context_str。
   router         - 路由决策：根据问题、证据图谱、预算、已访问路径等，决策下一步动作（keyword_search / get_entity_info / get_neighbors / FINISH_AND_ANSWER），写入 state.action。
-  executor       - 工具执行：根据 action 调用工具，得到原始文本 raw_result；若为 FINISH_AND_ANSWER 则直接写 answer 并设 executor_done=True。
-  compressor     - 信息提炼：将 raw_result 提炼为 new_entities、new_relations，合并到 state.evidence_graph。
+  executor       - 工具执行：根据 action 调用工具，得到工具输出文本 tool_output；若为 FINISH_AND_ANSWER 则直接写 answer 并设 executor_done=True。
+  compressor     - 信息提炼：将 tool_output 提炼为 new_entities、new_relations，合并到 state.evidence_graph。
   finish_path    - 收尾推理：若 Executor 已给答案则直接使用，否则调用 Reasoner 基于 evidence_graph 推理出 answer 与 reasoning。
   write_memory   - 写入记忆：将本轮问题、答案、关键证据总结为一条事实 fact，写入 state.written_fact（持久化由调用方负责）。
 
@@ -36,6 +36,7 @@ LangGraph 在这里的作用是定义和编排这个流程，管理状态（如�
 """
 import init_path
 from config import OPENAI_BASE_URL, OPENAI_API_KEY, MODEL, execution_logger
+from data import dataset
 import json
 from typing import Literal, TypedDict
 
@@ -45,7 +46,8 @@ from langgraph.graph.state import CompiledStateGraph
 
 # 导入各个智能体组件的核心函数
 from src.agent.compressor import compress_messages  # 负责信息提炼
-from src.agent.executor import DEFAULT_TOOLS, execute_action  # 负责工具执行
+from src.agent.executor import execute_action  # 负责工具执行
+from src.tools import DEFAULT_TOOLS, make_tools_for_context, TOOL_COSTS  # 工具实现
 from src.agent.member import recall_memories, write_memory  # 负责记忆的召回与写入
 from src.agent.resoner import reason  # 负责最终推理
 from src.agent.router import get_next_action  # 负责决策下一步动作
@@ -54,14 +56,8 @@ from src.agent.router import get_next_action  # 负责决策下一步动作
 # 预算与状态定义
 # ---------------------------------------------------------------------------
 
-# 定义每个动作的成本，用于预算控制。这可以防止无限循环和资源滥用。
-# 比如，一次关键词搜索成本为1.0，查询实体信息成本更高，为3.0。
-COSTS = {
-    "keyword_search": 1.0,
-    "get_entity_info": 3.0,
-    "get_neighbors": 0.5,
-    "FINISH_AND_ANSWER": 0.0,  # 结束动作不消耗预算
-}
+# 动作成本：工具成本来自 src.tools.TOOL_COSTS，收尾动作 FINISH_AND_ANSWER 不消耗预算
+COSTS = {**TOOL_COSTS, "FINISH_AND_ANSWER": 0.0}
 
 # 默认的最大预算，如果用户不指定，则使用此值。
 DEFAULT_MAX_BUDGET = 10.0
@@ -85,13 +81,13 @@ class AgentState(TypedDict, total=False):
     visited_pages: list[str]  # 记录已访问的页面/实体，避免重复工作
     budget: float  # 当前剩余预算
     action: dict  # Router 节点决策出的当前动作
-    raw_result: str  # Executor 节点执行后得到的原始文本结果
+    tool_output: str  # Executor 节点执行后得到的工具输出文本
     executor_done: bool  # Executor 是否已完成任务并直接给出答案
     answer: str  # 最终生成的答案
     reasoning: str | None  # 最终答案的推理过程
     # trace: 执行轨迹列表。每一项对应一轮「Router → Executor → Compressor」循环。
     # 每项为一个 dict，由三节点依次补全：Router 写入 action、budget_after；
-    # Executor 在同一项上追加 result（done、raw_len、action_used）；Compressor 再追加 new_entities、new_relations。
+    # Executor 在同一项上追加 result（done、tool_output_len、action_executed）；Compressor 再追加 new_entities、new_relations。
     # 用于调试、审计以及 _format_step_message 等人读的步骤摘要。
 
     # 这里没有用框架的自动合并功能，而是手动实现了合并逻辑
@@ -230,6 +226,7 @@ def node_executor(state: AgentState) -> dict:
     【执行器节点】
     作用：负责执行 Router 决策的动作。它调用外部工具（如搜索引擎、API）来获取信息。
     """
+    # 走到executor节点时，state["action"]中已经被router写入了要执行的工具，所以这里直接获取
     action = state.get("action") or {}
     context_str = state.get("context_str") or ""
     tools = state.get("tools")
@@ -257,8 +254,8 @@ def node_executor(state: AgentState) -> dict:
     #             "budget_after": 9,
     #             "result": {
     #                 "done": false,
-    #                 "raw_len": 55,
-    #                 "action_used": {
+    #                 "tool_output_len": 55,
+    #                 "action_executed": {
     #                     "action": "keyword_search",
     #                     "query": "Inception"
     #                 }
@@ -273,39 +270,39 @@ def node_executor(state: AgentState) -> dict:
     # - trace[:-1] 表示保留前面所有的步骤（不变）。
     # - dict(trace[-1], result={...}) 表示在 trace 的最后一项基础上扩充新的 key（result），其值为若干关键信息：
     #   - "done": 本轮动作是否已经拿到最终答案/可以结束流程（布尔型）。
-    #   - "raw_len": 执行工具获得的原始信息长度（字符串长度，用于度量）。
-    #   - "action_used": 实际被执行的 action 内容（可能因为 refine/修正发生变化），方便追踪、审计。
+    #   - "tool_output_len": 工具输出文本长度（用于度量）。
+    #   - "action_executed": 实际被执行的 action 内容（可能因为 refine/修正发生变化），方便追踪、审计。
     # - 最终 trace 被更新为“除了最后一项外都原样保留，最后一项为新合并的数据”。
     trace = trace[:-1] + [dict(trace[-1], result={
         "done": result.get("done"),
-        "raw_len": len(result.get("raw") or ""),
-        "action_used": result.get("action_used"),
+        "tool_output_len": len(result.get("tool_output") or ""),
+        "action_executed": result.get("action_executed"),
     })]
 
     # 如果 Executor 认为任务已完成并直接给出了答案
     if result.get("done"):
         return {
-            "raw_result": "",  # 不需要原始结果了
+            "tool_output": "",  # 结束时不需工具输出
             "executor_done": True,
             "answer": (result.get("answer") or "").strip(),
             "trace": trace,
         }
     
-    # 如果任务未完成，处理原始结果
-    raw = result.get("raw") or ""
-    action_used = result.get("action_used") or action
-    act_name = action_used.get("action") or ""
+    # 如果任务未完成，处理工具输出
+    tool_output = result.get("tool_output") or ""
+    action_executed = result.get("action_executed") or action
+    act_name = action_executed.get("action") or ""
     visited_pages = list(state.get("visited_pages") or [])
     
     # 记录本次访问的页面或实体，用于避免重复访问
     if act_name == "keyword_search":
-        visited_pages.append(action_used.get("query") or "")
+        visited_pages.append(action_executed.get("query") or "")
     else:
-        visited_pages.append(action_used.get("entity_name") or "")
+        visited_pages.append(action_executed.get("entity_name") or "")
 
-    # 返回更新后的 state 部分：原始结果、未完成标记、更新的访问列表和 trace
+    # 返回更新后的 state 部分：工具输出、未完成标记、更新的访问列表和 trace
     return {
-        "raw_result": raw,
+        "tool_output": tool_output,
         "executor_done": False,
         "visited_pages": visited_pages,
         "trace": trace,
@@ -315,16 +312,16 @@ def node_executor(state: AgentState) -> dict:
 def node_compressor(state: AgentState) -> dict:
     """
     【压缩器/提炼器节点】
-    作用：将 Executor 获取的冗长、非结构化的原始结果（raw_result），
+    作用：将 Executor 获取的冗长、非结构化的工具输出（tool_output），
     通过 LLM 提炼成结构化的知识（新实体和新关系），并更新到全局证据图谱中。
     """
     question = state.get("question") or ""
-    raw = state.get("raw_result") or ""
+    tool_output = state.get("tool_output") or ""
     evidence_graph = state.get("evidence_graph") or {"entities": [], "relations": []}
     trace = list(state.get("trace") or [])
 
     # 调用 Compressor 智能体的核心逻辑进行信息提炼
-    compressed = compress_messages(question, raw)
+    compressed = compress_messages(question, tool_output)
     new_entities = compressed.get("new_entities") or []
     new_relations = compressed.get("new_relations") or []
     
@@ -332,7 +329,10 @@ def node_compressor(state: AgentState) -> dict:
     evidence_graph = _merge_evidence(evidence_graph, new_entities, new_relations)
     
     # 更新 trace，记录本次提炼出的实体和关系数量
-    trace = trace[:-1] + [dict(trace[-1], new_entities=len(new_entities), new_relations=len(new_relations))]
+    # 这里的写法等价于给trace的最后一项添加new_entities和new_relations字段
+    # trace[:-1] 是除了最后一项的所有 trace 步骤，
+    # dict(trace[-1], new_entities=..., new_relations=...) 是以最后一个 trace 字典为基础，添加/覆盖 new_entities/new_relations 字段
+    trace = trace[:-1] + [dict(trace[-1], new_entities_nums=len(new_entities), new_relations_nums=len(new_relations))]
 
     # 返回更新后的 state 部分：更新后的证据图谱和 trace
     return {
@@ -415,6 +415,7 @@ def route_after_router(state: AgentState) -> Literal["finish_path", "executor"]:
     action = state.get("action") or {}
     if (action.get("action") or "") == "FINISH_AND_ANSWER":
         return "finish_path"
+    # 要么结束，要么执行动作
     return "executor"
 
 # executor节点之后的条件边，如果Executor标记任务已完成，则走向finish_path节点，否则走向compressor节点
@@ -426,6 +427,7 @@ def route_after_executor(state: AgentState) -> Literal["finish_path", "compresso
     """
     if state.get("executor_done"):
         return "finish_path"
+    # 要么结束，要么执行工具，要执行的工具被router节点写入到state["action"]中
     return "compressor"
 
 # compressor节点之后的条件边，如果预算已耗尽，则走向finish_path节点，否则走向router节点
@@ -584,13 +586,13 @@ def run(
 def _state_snapshot(state: dict) -> dict:
     """
     生成可序列化、便于阅读的状态快照。
-    对于体积较大的字段（如 raw_result、长文本字段），自动截断字符长度，避免记录步骤信息时内存与日志过大。
+    对于体积较大的字段（如 tool_output、长文本字段），自动截断字符长度，避免记录步骤信息时内存与日志过大。
     工作原理说明：
-    - 只对 state 中的特定大字段（如 raw_result、context_str、reasoning）做字数截断处理；
+    - 只对 state 中的特定大字段（如 tool_output、context_str、reasoning）做字数截断处理；
     - 其它字段（包括列表、字典等结构化数据）直接保留原样，便于后续序列化和调试；
     """
     out = {}
-    truncate_keys = ("raw_result", "context_str", "reasoning")  # 需要截断的大字段 key
+    truncate_keys = ("tool_output", "context_str", "reasoning")  # 需要截断的大字段 key
     max_len = 500  # 截断的最大长度
     for k, v in state.items():
         if v is None:
@@ -672,9 +674,8 @@ def _format_step_message(step: dict, max_preview: int = 200) -> str:
         output.append(f"  budget_after: {budget}")
 
     elif node == "executor":
-        # 【执行节点】：核心关注是否做完 (done)、用了什么动作 (action_used)、原始结果 (raw_result)
-        # raw代表原始结果，如果原始结果为空，则显示为空字符串
-        raw = updates.get("raw_result") or ""
+        # 【执行节点】：核心关注是否做完 (done)、用了什么动作 (action_executed)、工具输出 (tool_output)
+        tool_output = updates.get("tool_output") or ""
         done = updates.get("executor_done")
         
         # 因为只有Router节点可以写入新的trace记录，而Executor节点只能更新和替换当前trace的最后一项的部分字段
@@ -682,13 +683,13 @@ def _format_step_message(step: dict, max_preview: int = 200) -> str:
         trace = updates.get("trace") or []
         # 尝试获取trace的最后一项，如果trace为空，则返回空字典
         last_trace = trace[-1] if trace else {}
-        # 尝试获取last_trace的result字段的action_used字段，如果last_trace为空，则返回空字典
-        action_used = last_trace.get("result", {}).get("action_used") or {}
+        # 尝试获取last_trace的result字段的action_executed字段，如果last_trace为空，则返回空字典
+        action_executed = last_trace.get("result", {}).get("action_executed") or {}
         
         output.append(f"  executor_done: {done}")
-        output.append(f"  action_used: {action_used}")
-        # 原始结果通常是网页内容，非常长，必须截断
-        output.append(f"  raw_result 预览: {raw[:max_preview]}{'...' if len(raw) > max_preview else ''}")
+        output.append(f"  action_executed: {action_executed}")
+        # 工具输出通常较长，预览时截断
+        output.append(f"  tool_output 预览: {tool_output[:max_preview]}{'...' if len(tool_output) > max_preview else ''}")
 
     elif node == "compressor":
         # 【压缩节点】：核心关注知识图谱的变化（新增了多少实体/关系 vs 总数）
@@ -735,19 +736,21 @@ def _format_step_message(step: dict, max_preview: int = 200) -> str:
 # 便于直接运行测试
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    # 定义一个测试问题
-    q = "《盗梦空间》的导演还导演了哪部 2014 年上映的电影？"
-    print("--- LangGraph 多智能体流程（占位工具）---")
-    
-    # 调用 run 函数执行流程
-    # 这里 tools=None 意味着 Executor 将使用其内部的默认/占位实现
+    # 使用数据集（HotpotQA distractor train）中的第一条数据；关键词检索从该条的 context 中检索
+    first_example = dataset[0]
+    q = first_example["question"]
+    tools = make_tools_for_context(first_example["context"])
+    print("--- LangGraph 多智能体流程（关键词检索基于数据集第一条的 context）---")
+    print(f"测试数据: 数据集第一条 | id={first_example.get('id')} | type={first_example.get('type')} | question={q[:80]}{'...' if len(q) > 80 else ''}")
+
+    # 调用 run 函数执行流程；tools 使用真实检索（在 first_example 的 context 中检索）
     out = run(
         question=q,
         stored_facts=None,  # 不使用长期记忆
-        tools=None,          # 不提供自定义工具
-        max_budget=10.0,     # 设置预算
-        use_memory=False,    # 不写入记忆
-        executor_refine=False, # 不进行参数优化
+        tools=tools,        # 从数据集中第一条的 context 进行关键词检索
+        max_budget=10.0,    # 设置预算
+        use_memory=False,   # 不写入记忆
+        executor_refine=False,  # 不进行参数优化
     )
     
     # # 打印结果
