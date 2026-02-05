@@ -5,4 +5,6 @@
 /.VSCodeCounter/
 /config/API_KEY.env
 /log
+/evaluate/result/
+/evaluate/score/
 __pycache__
