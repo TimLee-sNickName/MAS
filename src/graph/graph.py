@@ -552,12 +552,14 @@ def run(
             flow.append(node_name)
             # 通过_state_snapshot函数对状态更新字典updates进行加工，保证可序列化、便于阅读
             updates_serializable = _state_snapshot(updates)
+            # steps只是记录了每一步的执行信息，只用来记录日志，steps里面的数据还是全部来自于图的state
             steps.append({
                 "node": node_name,
                 "updates": updates_serializable,
                 # **是Python的解包操作符，用于将字典展开为关键字参数，相当于手动展开字典的每个键值对
                 # python字典解包合并中，如果key相同，则后面的会覆盖前面的，“后来者居上”
                 # {**state_so_far, **updates}就是执行完当前这一步后，整个系统最新全貌的精简快照
+                # "state_after"是执行完当前这一步后，图的最新state快照
                 "state_after": _state_snapshot({**state_so_far, **updates}),
             })
             # 合并本步所有节点的更新到当前状态（新值会覆盖旧值）；等价于按最新信息递进更新 state_so_far
