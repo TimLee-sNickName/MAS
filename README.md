@@ -77,13 +77,7 @@ pip install \
 
 ### 1. API Key 与模型
 
-项目会从 `config/API_KEY.env` 读取以下环境变量：
-
-- `OPENAI_API_KEY`
-- `OPENAI_BASE_URL`
-- `MODEL`
-
-你可以复制模板并填写：
+项目会从 `config/API_KEY.env` 读取环境变量，你可以复制配置模板：
 
 ```bash
 cp config/API_KEY_template.env config/API_KEY.env
