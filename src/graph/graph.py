@@ -1,5 +1,5 @@
 """
-多智能体编排图：使用 LangGraph 将 Router、Executor、Compressor、Reasoner、Member 串联为 HotpotQA 式检索-推理流程。
+多智能体编排图：使用 LangGraph 将 Router、Executor、Compressor、Reasoner、Rememberer 串联为 HotpotQA 式检索-推理流程。
 
 节点的调度：节点的调度是由框架完成的，我们只需要定义好节点和边，框架会自动调度节点和边。
 状态的更新：每个节点对State的更新就是该节点的返回值，这个更新的过程是由框架自动完成的，而更新策略则是由用户指定，如果定义了operator.add，代表追加模式，否则默认覆盖模式
@@ -48,7 +48,7 @@ from langgraph.graph.state import CompiledStateGraph
 from src.agent.compressor import compress_messages  # 负责信息提炼
 from src.agent.executor import execute_action  # 负责工具执行
 from src.tools import DEFAULT_TOOLS, make_tools_for_context, TOOL_COSTS  # 工具实现
-from src.agent.member import recall_memories, write_memory  # 负责记忆的召回与写入
+from src.agent.rememberer import recall_memories, write_memory  # 负责记忆的召回与写入
 from src.agent.resoner import reason  # 负责最终推理
 from src.agent.router import get_next_action  # 负责决策下一步动作
 
@@ -155,7 +155,7 @@ def _merge_evidence(knowledge_graph: dict, new_entities: list, new_relations: li
 # ---------------------------------------------------------------------------
 # 节点实现（每个节点是流程中的一个智能体或步骤）
 # ---------------------------------------------------------------------------
-# 记忆召回节点，使用member Agent的召回能力
+# 记忆召回节点，使用 rememberer Agent 的召回能力
 def node_recall(state: AgentState) -> dict:
     """
     【记忆召回节点】
@@ -375,7 +375,7 @@ def node_finish_path(state: AgentState) -> dict:
         
     return {"answer": answer, "reasoning": reasoning or ""}
 
-# 记忆写入节点，使用member Agent的写入能力
+# 记忆写入节点，使用 rememberer Agent 的写入能力
 def node_write_memory(state: AgentState) -> dict:
     """
     【记忆写入节点】
@@ -389,7 +389,7 @@ def node_write_memory(state: AgentState) -> dict:
     written_fact = None
     # 如果启用了记忆功能并且成功得到了答案
     if use_memory and answer:
-        # 调用 Member 智能体的写入功能
+        # 调用 Rememberer 智能体的写入功能
         written = write_memory(
             question=question,
             answer=answer,

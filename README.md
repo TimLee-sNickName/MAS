@@ -1,6 +1,6 @@
 # MAS
 
-MAS 是一个基于 Python 的多智能体系统（Multi‑Agent System）示例工程，使用 **LangGraph** 将多个 Agent（Router / Executor / Compressor / Reasoner / Member）编排成面向 **HotpotQA 风格多跳问答** 的检索‑推理流水线，并提供可配置的日志与评测工具。
+MAS 是一个基于 Python 的多智能体系统（Multi‑Agent System）示例工程，使用 **LangGraph** 将多个 Agent（Router / Executor / Compressor / Reasoner / Rememberer）编排成面向 **HotpotQA 风格多跳问答** 的检索‑推理流水线，并提供可配置的日志与评测工具。
 
 ## 功能概览
 
@@ -15,17 +15,17 @@ MAS 是一个基于 Python 的多智能体系统（Multi‑Agent System）示例
 
 核心编排在 `src/graph/graph.py`，基于 LangGraph 的 StateGraph，将多智能体串成一条「检索‑推理」流水线：
 
-1. **Recall**：从长期记忆中召回与问题相关的事实（`member.recall_memories`）。
+1. **Recall**：从长期记忆中召回与问题相关的事实（`rememberer.recall_memories`）。
 2. **Router**：根据已知实体与预算决定下一步动作（`router.get_next_action`）。
 3. **Executor**：执行动作（检索/查实体/邻居），返回原始文本（`executor.execute_action`）。
 4. **Compressor**：将原始文本提炼为实体和关系（`compressor.compress_messages`）。
 5. **Finish/Reasoner**：基于证据图谱给出最终答案（`resoner.reason`）。
-6. **Write Memory**：把本轮问答写入长期记忆（`member.write_memory`）。
+6. **Write Memory**：把本轮问答写入长期记忆（`rememberer.write_memory`）。
 
 `run()` 内部每次 yield 一个节点的更新，并将每步的信息写入日志。
 
 ## 目录结构
-- `src/agent/` 多智能体组件（Router/Executor/Compressor/Reasoner/Member）
+- `src/agent/` 多智能体组件（Router/Executor/Compressor/Reasoner/Rememberer）
 - `src/graph/` LangGraph 编排与运行入口
 - `src/tools/` 工具/路径初始化
 - `config/` 项目配置、日志与环境变量加载
